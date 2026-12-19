@@ -475,6 +475,8 @@ def bridge_definitions(names, namespace):
     ]
     namespace.setdefault("capture_klf_connection", lambda: None)
     namespace.setdefault("CFG", {})
+    namespace.setdefault("publish_shutdown_status", lambda: None)
+    namespace.setdefault("SHUTDOWN_REPORT_WRITTEN", False)
     namespace.setdefault("SHUTDOWN_REQUESTED", False)
     namespace.setdefault("BRIDGE_COMMAND_TASKS", set())
     namespace.setdefault("RECOVERY_REQUESTED", False)

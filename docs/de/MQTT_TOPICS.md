@@ -271,6 +271,22 @@ unknown=99
 
 `<root_topic>/health` enthält eine JSON-Zusammenfassung mit `status`, `status_detail` und `status_live` (jeweils mit `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, den Recovery-Feldern (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` und `ts` (Publish-Zeitstempel in UTC). Sie wird jede Minute erneut veröffentlicht — ihr `ts` zeigt also auch, wie frisch der retained Status ist.
 
+## Shutdown-Diagnose
+
+`<root_topic>/shutdown/<suffix>`: QoS 1, retained. Fehlende Angaben sind `none`.
+
+| Suffix | Werte / Bedeutung |
+| --- | --- |
+| `state` | `stopping`, `monitor_disable`, `reboot_requested`, `completed` |
+| `result` | `pending`, `not_connected`, `reboot_confirmed`, `monitor_confirmed`, `closed`, `unconfirmed`, `timeout`, `cancelled` |
+| `monitor` | `pending`, `not_requested`, `not_connected`, `not_authenticated`, `confirmed`, `unconfirmed` |
+| `api_reboot` | `pending`, `disabled`, `skipped_not_connected`, `skipped_not_authenticated`, `skipped_pending_recovery`, `not_requested`, `unconfirmed`, `confirmed` |
+| `started_at`, `finished_at` | UTC-Zeitstempel in ISO-8601 |
+| `api_reboot_requested_at` | UTC-Zeitpunkt des Neustartversuchs |
+| `boot_wait_until` | UTC-Ende der ausstehenden Bootfrist von 30 Sekunden |
+
+Retained-Werte beschreiben das letzte Beenden und belegen keine aktuelle Verbindung. `confirmed` bestätigt die API-Antwort, keine erfolgreiche Anmeldung nach dem nächsten Start. `unconfirmed` beweist nicht, dass der Neustart unterblieben ist.
+
 ## Optionale API-Recovery
 
 Die standardmäßig deaktivierte Option `api_powercycle_enabled` veröffentlicht Status und Historie unter `<root_topic>/recovery/api_powercycle/`. Alle Topics verwenden QoS 1 und retained. `completed` bestätigt den API-Neustart und die anschließende Anmeldung; `recovered` bedeutet Wiederanmeldung nach einem unbestätigten Neustartversuch. Ohne erreichbare API ist kein API-Neustart möglich.

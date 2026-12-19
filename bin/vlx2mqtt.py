@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import paho.mqtt.client as mqtt
 from pyvlx import OpeningDevice, PyVLX
+from shutdown_history import ShutdownHistory
 from klf_connection import ManagedPyVLX, RecoveryState
 from pyvlx.exception import PyVLXException
 
@@ -122,6 +123,7 @@ DEFAULT_CFG = {
     "logfile": "/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log",
     "log_max_bytes": 5 * 1024 * 1024,
     "log_backup_count": 5,
+    "shutdown_api_reboot_enabled": False,
     "api_powercycle_enabled": False,
     "external_recovery_enabled": False,
     "external_recovery_threshold": 4,
@@ -253,6 +255,7 @@ def load_cfg_file(path: str) -> dict:
     if cfg["log_backup_count"] < 0 or cfg["log_backup_count"] > 20:
         print("WARNING: log_backup_count out of range (0..20), using default", file=sys.stderr)
         cfg["log_backup_count"] = DEFAULT_CFG["log_backup_count"]
+    cfg["shutdown_api_reboot_enabled"] = _cfg_bool(_cfg_str(sec, "shutdown_api_reboot_enabled", "false"), False)
     cfg["api_powercycle_enabled"] = _cfg_bool(_cfg_str(sec, "api_powercycle_enabled", "false"), False)
     cfg["external_recovery_enabled"] = _cfg_bool(
         _cfg_str(sec, "external_recovery_enabled", str(cfg["external_recovery_enabled"])),
@@ -1189,6 +1192,8 @@ RECOVERY_WAITING = False
 RECOVERY_WAITING_REASON = None
 RECOVERY_WAITING_UNTIL = None
 MAIN_LOOP = None
+SHUTDOWN_REPORT_WRITTEN = False
+SHUTDOWN_HISTORY = ShutdownHistory("/opt/loxberry/data/plugins/vlx2mqtt/shutdown.json")
 SHUTDOWN_REQUESTED = False
 BRIDGE_COMMAND_TASKS = set()
 KLF_SESSION_ACTIVE = False
@@ -1710,6 +1715,7 @@ def publish_recovery_status():
     """Publish external recovery state including numeric code topics."""
     try:
         publish_api_powercycle_status()
+        publish_shutdown_status()
         if RECOVERY_REQUESTED:
             recovery_reason = "none" if RECOVERY_REASON is None else str(RECOVERY_REASON)
             recovery_state = "requested"
@@ -2341,9 +2347,20 @@ mqttc.on_disconnect = mqtt_on_disconnect
 # ============================================================
 
 
-async def cleanup_pyvlx_instance(instance, reason=""):
+async def cleanup_pyvlx_instance(instance, reason: str = "") -> None:
+    regular = reason == "shutdown"
     if instance is not None:
-        await instance.aclose(clean=reason in ("shutdown", "session end"))
+        await instance.aclose(clean=reason in ("shutdown", "session end"),
+                              reboot=regular and CFG["shutdown_api_reboot_enabled"],
+                              on_shutdown=record_shutdown_report if regular else None)
+    elif regular and not SHUTDOWN_REPORT_WRITTEN:
+        # A second service stop during the previous reboot's startup wait
+        # must preserve the outstanding boot deadline for the next process.
+        report = dict(SHUTDOWN_HISTORY.report) if SHUTDOWN_HISTORY.boot_wait_remaining() > 0 else {}
+        report.update(state="completed", result="not_connected", monitor="not_connected",
+                      api_reboot="skipped_not_connected" if CFG["shutdown_api_reboot_enabled"] else "disabled",
+                      finished_at=datetime.now(timezone.utc).isoformat())
+        record_shutdown_report(report)
 
 
 # ============================================================
@@ -3661,17 +3678,14 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
             request_shutdown(stop_event)
         elif pyvlx is not None:
             pyvlx.begin_shutdown()
-        await cancel_bridge_commands()
         for task in tasks:
             task.cancel()
-        try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        except Exception:
-            pass
+        if tasks:
+            await asyncio.wait(tasks, timeout=3)
+        await cancel_bridge_commands()
 
-        # Disconnect pyvlx cleanly without rebooting the gateway
         try:
-            await cleanup_pyvlx_instance(pyvlx, "shutdown" if stop_event.is_set() else "session end")
+            await cleanup_pyvlx_instance(pyvlx, "shutdown" if SHUTDOWN_REQUESTED else "session end")
             pyvlx = None
         except Exception:
             logging.debug("pyvlx cleanup at session end failed", exc_info=True)
@@ -3729,6 +3743,10 @@ async def main():
         SERVICE_STATE = "running"
         SERVICE_DETAIL = "connecting to KLF"
 
+        publish_shutdown_status()
+        if not await wait_for_shutdown_reboot(stop_event):
+            return
+
         # Session supervisor: (re)connect whenever the KLF session ends
         # (reconnect requested via recovery/stale/failure paths).
         while not stop_event.is_set():
@@ -3785,10 +3803,13 @@ async def main():
         clear_external_recovery()
 
     finally:
+        regular = SHUTDOWN_REQUESTED or stop_event.is_set()
         SHUTDOWN_REQUESTED = True
-        await cancel_bridge_commands()
         if pyvlx is not None:
-            await cleanup_pyvlx_instance(pyvlx, "shutdown" if stop_event.is_set() else "session exception")
+            pyvlx.begin_shutdown()
+        await cancel_bridge_commands()
+        if pyvlx is not None or (regular and not SHUTDOWN_REPORT_WRITTEN):
+            await cleanup_pyvlx_instance(pyvlx, "shutdown" if regular else "session exception")
             pyvlx = None
         # Session tasks and the pyvlx instance are cleaned up by
         # _run_klf_session() when the session ends.
@@ -3925,6 +3946,31 @@ def on_api_powercycle_state(state, detail):
         logging.warning("Could not save API power-cycle history")
     publish_api_powercycle_status()
     publish_bridge_status()
+
+def publish_shutdown_status():
+    report = SHUTDOWN_HISTORY.report
+    for key in ("state", "result", "monitor", "api_reboot", "started_at",
+                "finished_at", "api_reboot_requested_at", "boot_wait_until"):
+        mqtt_publish_if_changed(f"{CFG['root_topic']}/shutdown/{key}", report.get(key, "none"), qos=1, retain=True)
+
+def record_shutdown_report(report):
+    global SHUTDOWN_REPORT_WRITTEN
+    SHUTDOWN_REPORT_WRITTEN = True
+    SHUTDOWN_HISTORY.save(report)
+    publish_shutdown_status()
+
+async def wait_for_shutdown_reboot(stop_event):
+    remaining = SHUTDOWN_HISTORY.boot_wait_remaining()
+    if SHUTDOWN_HISTORY.report:
+        logging.info("Previous KLF shutdown: %s", json.dumps(SHUTDOWN_HISTORY.report, sort_keys=True))
+    if remaining <= 0:
+        return not stop_event.is_set()
+    logging.info("Waiting %.1fs for KLF boot after previous shutdown API request", remaining)
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=remaining)
+        return False
+    except asyncio.TimeoutError:
+        return True
 
 if __name__ == "__main__":
     try:

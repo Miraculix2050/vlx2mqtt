@@ -99,7 +99,19 @@ If `rain_skip_during_recovery = true` is set, rain polling is paused while recov
 
 ## Connection setup and shutdown
 
-Connection setup and API operations belong to a specific session. Late transport and heartbeat results cannot affect its replacement. Regular shutdown cancels queued API/MQTT operations and disables the house status monitor with bounded waits. Cleanup never requests a gateway reboot.
+Connection setup and API operations belong to a specific session. Late transport and heartbeat results cannot affect its replacement. Regular shutdown cancels queued API/MQTT operations and disables the house status monitor with bounded waits. By default the gateway continues running.
+
+## Optional API reboot on regular shutdown
+
+**Reboot KLF200 via API on regular shutdown** is off by default (`shutdown_api_reboot_enabled = false`) and independent of API recovery. When enabled, the plugin also requests a KLF200 reboot when you:
+
+- manually restart the plugin service,
+- save the configuration with a service restart,
+- restart LoxBerry normally.
+
+The setting of the currently running service applies. The plugin uses only the existing authenticated connection. It never repeats an unconfirmed request or duplicates a pending recovery reboot. On startup it waits out the remainder of the 30-second boot interval. Replacing a session during recovery does not trigger this option.
+
+The plugin allows 15 seconds for cleanup, including up to two attempts to disable the status monitor. The systemd stop timeout is 30 seconds. The file `shutdown.json` preserves the result across upgrades. This option cannot reboot a gateway during a power loss or when its API is already unreachable.
 
 ## Optional API power-cycle
 

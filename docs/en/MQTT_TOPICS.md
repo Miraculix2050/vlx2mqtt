@@ -271,6 +271,22 @@ unknown=99
 
 `<root_topic>/health` contains a JSON summary with `status`, `status_detail` and `status_live` (each with its `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, the recovery fields (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` and `ts` (publish timestamp in UTC). It is republished every minute, so its `ts` also shows how fresh the retained status is.
 
+## Shutdown diagnostics
+
+`<root_topic>/shutdown/<suffix>`: QoS 1, retained. Missing facts are `none`.
+
+| Suffix | Values / meaning |
+| --- | --- |
+| `state` | `stopping`, `monitor_disable`, `reboot_requested`, `completed` |
+| `result` | `pending`, `not_connected`, `reboot_confirmed`, `monitor_confirmed`, `closed`, `unconfirmed`, `timeout`, `cancelled` |
+| `monitor` | `pending`, `not_requested`, `not_connected`, `not_authenticated`, `confirmed`, `unconfirmed` |
+| `api_reboot` | `pending`, `disabled`, `skipped_not_connected`, `skipped_not_authenticated`, `skipped_pending_recovery`, `not_requested`, `unconfirmed`, `confirmed` |
+| `started_at`, `finished_at` | UTC ISO-8601 timestamp |
+| `api_reboot_requested_at` | UTC timestamp of the reboot attempt |
+| `boot_wait_until` | UTC deadline of the outstanding 30-second boot interval |
+
+Retained values describe the last shutdown; they do not prove current connectivity. `confirmed` confirms API acknowledgement, not successful login after the next startup. `unconfirmed` does not mean the reboot was not executed.
+
 ## Optional API recovery
 
 The disabled-by-default `api_powercycle_enabled` option publishes state and history under `<root_topic>/recovery/api_powercycle/`. All topics use QoS 1 and retained. `completed` confirms the reboot and subsequent login; `recovered` means login succeeded after an unconfirmed reboot attempt. An unreachable API cannot perform a reboot.

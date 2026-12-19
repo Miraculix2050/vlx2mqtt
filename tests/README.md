@@ -21,3 +21,5 @@ For the UI tests install Perl with CGI, Config::Simple and HTML::Template
 Run separately from the same directory.
 
     perl tests/test_frontend.pl
+
+Shutdown tests simulate API acknowledgements and verify the boot delay across restarts.

@@ -24,7 +24,13 @@ class UpgradeStateTests(unittest.TestCase):
         self.config.joinpath("vlx2mqtt.cfg").write_text(
             "[vlx2mqtt]\napi_powercycle_enabled = true\n"
         )
-        self.states = {"api_powercycle.json": {"completed_count": 3}}
+        self.states = {
+            "shutdown.json": {
+                "api_reboot": "unconfirmed",
+                "boot_wait_until": "2026-12-19T15:00:30+00:00",
+            },
+            "api_powercycle.json": {"completed_count": 3},
+        }
         for name, value in self.states.items():
             self.data.joinpath(name).write_text(json.dumps(value))
         self.data.joinpath("venv").mkdir()

@@ -42,6 +42,12 @@ for my $value (0, 1) {
     my $expected = $value ? 'true' : 'false';
     like($text, qr/^api_powercycle_enabled = $expected$/m, "INI stores $expected");
 }
+is($cfg->{'vlx2mqtt.shutdown_api_reboot_enabled'}, '0', 'shutdown reboot defaults to disabled');
+for my $enabled (0, 1) {
+    $cfg->{'vlx2mqtt.shutdown_api_reboot_enabled'} = $enabled;
+    save_cfg_hash($file, $cfg);
+    is(cfg_bool(load_cfg_hash($file)->{'vlx2mqtt.shutdown_api_reboot_enabled'}), $enabled, 'shutdown option survives save/load');
+}
 TEST
 eval $extracted;
 die $@ if $@;

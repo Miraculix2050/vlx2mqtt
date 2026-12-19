@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
@@ -341,41 +343,210 @@ class ManagedPyVLX(PyVLX):
             if task is not current and not task.done():
                 task.cancel()
 
-    async def aclose(self, clean=False):
+    async def aclose(self, clean=False, reboot=False, on_shutdown=None):
+        # One owner for concurrent cleanup callers; a second stop must never
+        # publish a fresh pending report or send a second reboot request.
         if self._close_report is not None:
-            return
+            return dict(self._close_report)
         self._api_tasks.discard(asyncio.current_task())
-        self.begin_shutdown()
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._aclose_impl(clean))
+            self.begin_shutdown()
+            self._close_task = asyncio.create_task(self._aclose_impl(clean, reboot, on_shutdown))
         try:
-            await self._close_task
-        finally:
+            return await self._close_task
+        except asyncio.CancelledError:
+            # Cancellation can reach the child before its first instruction;
+            # in that case its finally block has never been installed.
             self.connection.disconnect(notify_callbacks=False)
             self._authenticated = False
-            self._close_report = {"closed": True}
+            if self._close_report is None:
+                now = datetime.now(timezone.utc).isoformat()
+                remaining = (
+                    max(0.0, self._boot_until - asyncio.get_running_loop().time())
+                    if self._api_recovery_pending
+                    else 0
+                )
+                self._close_report = dict(
+                    state="completed",
+                    result="cancelled",
+                    monitor="unconfirmed" if clean else "not_requested",
+                    api_reboot="skipped_pending_recovery"
+                    if reboot and self._api_recovery_pending
+                    else "not_requested"
+                    if reboot
+                    else "disabled",
+                    started_at=now,
+                    finished_at=now,
+                    api_reboot_requested_at="none",
+                    boot_wait_until=datetime.fromtimestamp(
+                        time.time() + remaining, timezone.utc
+                    ).isoformat()
+                    if remaining
+                    else "none",
+                    detail="Shutdown cleanup cancelled before it started",
+                )
+                logging.warning(
+                    "KLF shutdown cleanup cancelled before it started; transport closed"
+                )
+                if on_shutdown is not None:
+                    try:
+                        on_shutdown(dict(self._close_report))
+                    except Exception:
+                        logging.exception("Could not record cancelled KLF shutdown")
+            raise
 
-    async def _aclose_impl(self, clean):
+    async def _aclose_impl(self, clean=False, reboot=False, on_shutdown=None):
+        """Retire this client, with one optional reboot on its authenticated socket.
+
+        The 15-second budget includes queue draining and lock acquisition. No
+        phase opens another connection and an uncertain reboot is never retried.
+        on_shutdown persists facts before a reboot is attempted, not a recovery
+        outcome notification. It is supplied only for a regular process stop.
+        """
+        if self._close_report is not None:
+            return dict(self._close_report)
+        report = dict(
+            state="stopping",
+            result="pending",
+            monitor="pending" if clean else "not_requested",
+            api_reboot="pending" if reboot else "disabled",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            api_reboot_requested_at="none",
+            boot_wait_until="none",
+            detail="",
+        )
+
+        def update(**values):
+            report.update(values)
+            logging.info(
+                "KLF shutdown: state=%s monitor=%s api_reboot=%s result=%s detail=%s",
+                report["state"],
+                report["monitor"],
+                report["api_reboot"],
+                report["result"],
+                report["detail"],
+            )
+            if on_shutdown is not None:
+                try:
+                    on_shutdown(dict(report))
+                except Exception:
+                    logging.exception("Could not record KLF shutdown state")
+
+        self.begin_shutdown()
+        update()
         try:
             async with asyncio.timeout(15):
-                pending = {t for t in self._api_tasks if not t.done()}
+                if self._close_report is not None:
+                    return dict(self._close_report)
+                pending = {
+                    t for t in self._api_tasks if t is not asyncio.current_task() and not t.done()
+                }
                 if pending:
-                    await asyncio.wait(pending, timeout=3)
+                    _, pending = await asyncio.wait(pending, timeout=3)
+                    if pending:
+                        logging.warning(
+                            "KLF shutdown: %d API tasks did not stop in time", len(pending)
+                        )
                 await self._stop_heartbeat()
                 async with self._setup_lock:
                     self._setup_owner = asyncio.current_task()
-                    if clean and self.connection.connected and self._authenticated:
-                        for attempt in range(2):
-                            try:
-                                async with asyncio.timeout(3):
-                                    await self.klf200.house_status_monitor_disable(
-                                        pyvlx=self, timeout=2
+                    if self._api_recovery_pending:
+                        remaining = max(0.0, self._boot_until - asyncio.get_running_loop().time())
+                        report["boot_wait_until"] = datetime.fromtimestamp(
+                            time.time() + remaining, timezone.utc
+                        ).isoformat()
+                    if not self.connection.connected or not self._authenticated:
+                        report["monitor"] = (
+                            "not_connected"
+                            if not self.connection.connected
+                            else "not_authenticated"
+                        )
+                        if reboot:
+                            report["api_reboot"] = (
+                                "skipped_not_connected"
+                                if not self.connection.connected
+                                else "skipped_not_authenticated"
+                            )
+                        update(state="completed", result="not_connected")
+                    else:
+                        if clean:
+                            for attempt in range(2):
+                                try:
+                                    update(state="monitor_disable", detail=f"attempt {attempt + 1}")
+                                    async with asyncio.timeout(3):
+                                        await self.klf200.house_status_monitor_disable(
+                                            pyvlx=self, timeout=2
+                                        )
+                                    report["monitor"] = "confirmed"
+                                    break
+                                except Exception as exc:
+                                    report["monitor"] = "unconfirmed"
+                                    logging.warning(
+                                        "KLF monitor disable failed during shutdown: %s", exc
                                     )
-                                break
-                            except Exception:
-                                logging.warning("KLF monitor disable failed during shutdown")
+                                    if not self.connection.connected:
+                                        break
+                        if reboot:
+                            if self._api_recovery_pending:
+                                report["api_reboot"] = "skipped_pending_recovery"
+                            elif not self.connection.connected:
+                                report["api_reboot"] = "skipped_not_connected"
+                            else:
+                                # Persist the uncertain attempt and boot deadline BEFORE
+                                # sending. Never repeat even if confirmation is lost.
+                                now = time.time()
+                                self._api_recovery_pending = True
+                                self._reboot_confirmed = False
+                                self._boot_until = asyncio.get_running_loop().time() + 30
+                                report["api_reboot_requested_at"] = datetime.fromtimestamp(
+                                    now, timezone.utc
+                                ).isoformat()
+                                report["boot_wait_until"] = datetime.fromtimestamp(
+                                    now + 30, timezone.utc
+                                ).isoformat()
+                                update(
+                                    state="reboot_requested",
+                                    api_reboot="unconfirmed",
+                                    detail="Requesting API reboot before regular stop",
+                                )
+                                try:
+                                    async with asyncio.timeout(5):
+                                        confirmed = await self.klf200.reboot()
+                                    if confirmed:
+                                        self._reboot_confirmed = True
+                                        report["api_reboot"] = "confirmed"
+                                except Exception as exc:
+                                    logging.warning(
+                                        "KLF shutdown API reboot was not confirmed: %s", exc
+                                    )
+                                # Give the KLF a full boot interval after the
+                                # acknowledgement or end of the uncertain call.
+                                self._boot_until = asyncio.get_running_loop().time() + 30
+                                report["boot_wait_until"] = datetime.fromtimestamp(
+                                    time.time() + 30, timezone.utc
+                                ).isoformat()
+                        result = (
+                            "reboot_confirmed"
+                            if report["api_reboot"] == "confirmed"
+                            else "monitor_confirmed"
+                            if report["monitor"] == "confirmed" and not reboot
+                            else "closed"
+                            if not clean and not reboot
+                            else "unconfirmed"
+                        )
+                        update(state="completed", result=result, detail="")
         except TimeoutError:
-            logging.warning("KLF cleanup exceeded 15-second budget")
+            update(
+                state="completed", result="timeout", detail="15-second shutdown budget exhausted"
+            )
+        except asyncio.CancelledError:
+            update(state="completed", result="cancelled", detail="Shutdown cleanup cancelled")
+            raise
         finally:
             self.connection.disconnect(notify_callbacks=False)
+            self._authenticated = False
             self._setup_owner = None
+            report["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._close_report = dict(report)
+            update()
+        return dict(report)

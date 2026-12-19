@@ -99,7 +99,19 @@ Wenn `rain_skip_during_recovery = true` gesetzt ist, wird Rain-Polling während 
 
 ## Verbindungsaufbau und Beenden
 
-Verbindungsaufbau und API-Aufrufe werden einer konkreten Sitzung zugeordnet. Verspätete Transport- und Heartbeat-Ergebnisse können eine neue Verbindung nicht beeinflussen. Beim regulären Beenden werden wartende API-/MQTT-Aufgaben beendet und der Statusmonitor mit begrenzter Wartezeit abgeschaltet. Der Verbindungsabbau fordert keinen KLF-Neustart an.
+Verbindungsaufbau und API-Aufrufe werden einer konkreten Sitzung zugeordnet. Verspätete Transport- und Heartbeat-Ergebnisse können eine neue Verbindung nicht beeinflussen. Beim regulären Beenden werden wartende API-/MQTT-Aufgaben beendet und der Statusmonitor mit begrenzter Wartezeit abgeschaltet. Standardmäßig bleibt das KLF200 dabei eingeschaltet und läuft weiter.
+
+## Optionaler API-Neustart beim regulären Beenden
+
+**KLF200 beim regulären Beenden per API neu starten** ist standardmäßig ausgeschaltet (`shutdown_api_reboot_enabled = false`) und unabhängig von der API-Recovery. Ist die Option aktiv, fordert das Plugin auch in diesen Fällen einen Neustart des KLF200 an:
+
+- beim manuellen Neustart des Plugin-Dienstes,
+- beim Speichern der Konfiguration mit Dienstneustart,
+- beim regulären Neustart des LoxBerry.
+
+Dabei gilt die Einstellung des gerade laufenden Dienstes. Das Plugin nutzt ausschließlich die bestehende angemeldete Verbindung. Bei einer fehlenden Bestätigung oder einem bereits ausstehenden Recovery-Neustart sendet es keine weitere Anforderung. Beim nächsten Start wartet es die verbleibende Zeit der 30-sekündigen Bootfrist ab. Ein gewöhnlicher Sitzungswechsel während der Recovery löst diese Option nicht aus.
+
+Für das Beenden stehen dem Plugin 15 Sekunden zur Verfügung. Es versucht höchstens zweimal, den Statusmonitor abzuschalten. systemd erlaubt insgesamt 30 Sekunden. Die Datei `shutdown.json` bewahrt das Ergebnis auch über Updates hinweg. Bei einem Stromausfall oder einer nicht mehr erreichbaren API ist dieser Neustart nicht möglich.
 
 ## Optionaler API Power-Cycle
 
