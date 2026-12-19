@@ -55,7 +55,20 @@ cleanup_upgrade_backups() {
         fi
     done
 }
-trap cleanup_upgrade_backups EXIT
+cleanup_on_exit() {
+    local result=$?
+    if [ "$result" -eq 0 ]; then
+        cleanup_upgrade_backups
+    else
+        # Never leave credentials in shared temporary storage after failure.
+        # Recovery-only backups contain no credentials and can be retried.
+        for d in "$LOGBACKUPROOT" "$TMPBACKUPROOT" "$LEGACY_BACKUPROOT"; do
+            [ -z "$d" ] || rm -rf "$d/config"
+        done
+        rm -rf "${LBPLOG_SAFE}/${PDIR}/.config-backup"
+    fi
+}
+trap cleanup_on_exit EXIT
 
 ensure_ini_key() {
     # Insert "key = value" at the end of the [vlx2mqtt] section (before the
@@ -154,6 +167,7 @@ if [ -f "$CFGFILE" ]; then
         echo "<INFO> Added missing [vlx2mqtt] section to $CFGFILE"
     fi
 
+    ensure_ini_key "$CFGFILE" "api_powercycle_enabled" "false" || exit 2
     ensure_ini_key "$CFGFILE" "topic_identifier" "name" || { echo "<ERROR> Failed to migrate config key topic_identifier"; exit 2; }
     ensure_ini_key "$CFGFILE" "rain_poll_interval" "300" || { echo "<ERROR> Failed to migrate config key rain_poll_interval"; exit 2; }
     ensure_ini_key "$CFGFILE" "rain_read_timeout" "15.0" || { echo "<ERROR> Failed to migrate config key rain_read_timeout"; exit 2; }
@@ -175,6 +189,22 @@ if [ -f "$CFGFILE" ]; then
     ensure_ini_key "$CFGFILE" "log_backup_count" "5" || { echo "<ERROR> Failed to migrate config key log_backup_count"; exit 2; }
 else
     echo "<INFO> No config file found at $CFGFILE - skipping migration"
+fi
+
+# Restore the selected handover's API history before POSTROOT
+# starts the daemon. Support both the secure v1.0.11 and legacy layouts.
+PDATA="${LBPDATA:-/opt/loxberry/data/plugins}/${PDIR}"
+if [ -n "$RESTORE_SRC" ]; then
+    state_backup="${RESTORE_SRC%/config/${PDIR}}/recovery"
+    if [ -d "$state_backup" ]; then
+        mkdir -p "$PDATA" || exit 2
+        for state_file in api_powercycle.json; do
+            if [ -f "$state_backup/$state_file" ]; then
+                cp -a "$state_backup/$state_file" "$PDATA/$state_file" || exit 2
+                chmod 600 "$PDATA/$state_file" || exit 2
+            fi
+        done
+    fi
 fi
 
 # Cleanup upgrade backups (the EXIT trap also covers failure paths).

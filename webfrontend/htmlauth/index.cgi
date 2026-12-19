@@ -96,6 +96,7 @@ my %DEFAULTS = (
     'vlx2mqtt.backoff_max'                 => '30.0',
     'vlx2mqtt.verbose'                     => '0',
     'vlx2mqtt.logfile'                     => $default_logfile,
+    'vlx2mqtt.api_powercycle_enabled' => '0',
     'vlx2mqtt.external_recovery_enabled'   => '0',
     'vlx2mqtt.external_recovery_threshold' => '4',
     'vlx2mqtt.runtime_recovery_command_weight' => '2',
@@ -280,6 +281,7 @@ my @CFG_ORDER = (
     'vlx2mqtt.status_refresh_interval',
 
     '# Recovery / Power-Cycle',
+    'vlx2mqtt.api_powercycle_enabled',
     'vlx2mqtt.external_recovery_enabled',
     'vlx2mqtt.external_recovery_threshold',
     'vlx2mqtt.runtime_recovery_command_weight',
@@ -294,6 +296,7 @@ my %CFG_BOOL_KEYS = map { $_ => 1 } qw(
     vlx2mqtt.verbose
     vlx2mqtt.publish_rain_raw_limit
     vlx2mqtt.rain_skip_during_recovery
+    vlx2mqtt.api_powercycle_enabled
     vlx2mqtt.external_recovery_enabled
     vlx2mqtt.mqtt_tls
     vlx2mqtt.mqtt_tls_insecure
@@ -573,6 +576,11 @@ sub build_viu_xml {
     $x .= viu_cmd(title=>'Recovery_PowerCycleRequired', check=>"MQTT:\\i$rec_topic=\\i\\v", analog=>0);
     $x .= viu_cmd(title=>'Recovery_PowerCycleRequired_Code', check=>"MQTT:\\i$rec_code_topic=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_Reason', check=>"MQTT:\\i$root/recovery/reason=\\i\\v", analog=>0);
+    $x .= viu_cmd(title=>'API_PowerCycle_Active', check=>"MQTT:\\i$root/recovery/api_powercycle/active_code=\\i\\v", analog=>1, unit=>'<v>');
+    $x .= viu_cmd(title=>'API_PowerCycle_State', check=>"MQTT:\\i$root/recovery/api_powercycle/state=\\i\\v", analog=>0);
+    $x .= viu_cmd(title=>'API_PowerCycle_State_Code', check=>"MQTT:\\i$root/recovery/api_powercycle/state_code=\\i\\v", analog=>1, unit=>'<v>');
+    $x .= viu_cmd(title=>'API_PowerCycle_LastCompleted', check=>"MQTT:\\i$root/recovery/api_powercycle/last_completed_at=\\i\\v", analog=>0);
+    $x .= viu_cmd(title=>'API_PowerCycle_Count', check=>"MQTT:\\i$root/recovery/api_powercycle/completed_count=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_FailureCount', check=>"MQTT:\\i$root/recovery/failure_count=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_Reason_Code', check=>"MQTT:\\i$root/recovery/reason_code=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_State', check=>"MQTT:\\i$root/recovery/state=\\i\\v", analog=>0);
@@ -1132,6 +1140,7 @@ if ($cgi->param('save') && request_is_post() && csrf_ok() && !check_pin_if_suppl
     $newcfg{'vlx2mqtt.event_monitor_interval'} = vlx_trim($cgi->param('event_monitor_interval'));
     $newcfg{'vlx2mqtt.event_stale_warn_seconds'} = vlx_trim($cgi->param('event_stale_warn_seconds'));
     $newcfg{'vlx2mqtt.status_refresh_interval'} = vlx_trim($cgi->param('status_refresh_interval')) || '300';
+    $newcfg{'vlx2mqtt.api_powercycle_enabled'} = bool_param('api_powercycle_enabled');
     $newcfg{'vlx2mqtt.external_recovery_enabled'} = bool_param('external_recovery_enabled');
     $newcfg{'vlx2mqtt.external_recovery_threshold'} = vlx_trim($cgi->param('external_recovery_threshold'));
     $newcfg{'vlx2mqtt.runtime_recovery_command_weight'} = vlx_trim($cgi->param('runtime_recovery_command_weight')) || '2';
@@ -1231,6 +1240,7 @@ $template->param(
     backoff_max                         => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.backoff_max'})),
     logfile                             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.logfile'})),
     debug_verbose_checked               => (cfg_bool($cfg->{'vlx2mqtt.verbose'}) ? 'checked' : ''),
+    api_powercycle_enabled_checked => (cfg_bool($cfg->{'vlx2mqtt.api_powercycle_enabled'}) ? 'checked' : ''),
     external_recovery_enabled_checked   => (cfg_bool($cfg->{'vlx2mqtt.external_recovery_enabled'}) ? 'checked' : ''),
     external_recovery_threshold         => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_threshold'})),
     runtime_recovery_command_weight     => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.runtime_recovery_command_weight'} || '2')),

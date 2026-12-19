@@ -171,10 +171,12 @@ class RetiringSessionTests(unittest.TestCase):
             _connection_generation=1,
             _recovery_generation=0,
             _closing=False,
+            _recovering=False,
         )
         reconnect = asyncio.Event()
         reconnect.set()
         ns = dict(
+            api_powercycle_active=lambda: False,
             pyvlx=gateway,
             RECONNECT_EVENT=reconnect,
             KLF_STATE="klf_disconnected",

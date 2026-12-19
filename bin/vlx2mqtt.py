@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 import paho.mqtt.client as mqtt
 from pyvlx import OpeningDevice, PyVLX
-from klf_connection import ManagedPyVLX
+from klf_connection import ManagedPyVLX, RecoveryState
 from pyvlx.exception import PyVLXException
 
 try:
@@ -122,6 +122,7 @@ DEFAULT_CFG = {
     "logfile": "/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log",
     "log_max_bytes": 5 * 1024 * 1024,
     "log_backup_count": 5,
+    "api_powercycle_enabled": False,
     "external_recovery_enabled": False,
     "external_recovery_threshold": 4,
     "runtime_recovery_command_weight": 2,
@@ -252,6 +253,7 @@ def load_cfg_file(path: str) -> dict:
     if cfg["log_backup_count"] < 0 or cfg["log_backup_count"] > 20:
         print("WARNING: log_backup_count out of range (0..20), using default", file=sys.stderr)
         cfg["log_backup_count"] = DEFAULT_CFG["log_backup_count"]
+    cfg["api_powercycle_enabled"] = _cfg_bool(_cfg_str(sec, "api_powercycle_enabled", "false"), False)
     cfg["external_recovery_enabled"] = _cfg_bool(
         _cfg_str(sec, "external_recovery_enabled", str(cfg["external_recovery_enabled"])),
         default=cfg["external_recovery_enabled"],
@@ -1707,6 +1709,7 @@ def publish_bridge_status():
 def publish_recovery_status():
     """Publish external recovery state including numeric code topics."""
     try:
+        publish_api_powercycle_status()
         if RECOVERY_REQUESTED:
             recovery_reason = "none" if RECOVERY_REASON is None else str(RECOVERY_REASON)
             recovery_state = "requested"
@@ -1812,8 +1815,22 @@ def request_external_recovery(reason: str):
     global RECOVERY_REQUESTED, RECOVERY_REASON, LAST_EXTERNAL_RECOVERY_TS, WAIT_UNTIL_AFTER_RECOVERY, SERVICE_DETAIL
     global RECOVERY_WAITING, RECOVERY_WAITING_REASON, RECOVERY_WAITING_UNTIL
 
+    if (CFG.get("api_powercycle_enabled", False) and KLF_RECOVERY.ever_connected
+            and KLF_SESSION_ACTIVE and not KLF_RECOVERY.api_attempted
+            and reason in KLF_RECOVERY_TRIGGER_STATES):
+        request_klf_reconnect("API recovery before external escalation")
+        set_external_recovery_waiting(reason, _external_recovery_cooldown_remaining(), "API recovery")
+        return
+
+    if api_recovery_has_priority():
+        logging.info("External recovery deferred: API recovery has priority (reason=%s)", reason)
+        set_external_recovery_waiting(reason, _external_recovery_cooldown_remaining(), "API recovery")
+        return
+
+    KLF_RECOVERY.cancel_pending_api_recovery()
     if pyvlx is not None:
-        pyvlx.invalidate_queued_commands()
+        pyvlx.cancel_pending_api_recovery()
+
     now = time.time()
     RECOVERY_WAITING = False
     RECOVERY_WAITING_REASON = None
@@ -1865,6 +1882,27 @@ def clear_external_recovery(clear_reason: str = ""):
     publish_bridge_status()
 
 
+KLF_RECOVERY = RecoveryState()
+API_POWERCYCLE_STATE = "idle" if CFG["api_powercycle_enabled"] else "disabled"
+API_POWERCYCLE_DETAIL = ""
+API_POWERCYCLE_HISTORY_PATH = "/opt/loxberry/data/plugins/vlx2mqtt/api_powercycle.json"
+API_POWERCYCLE_HISTORY = {
+    "last_request_at": "none", "last_completed_at": "none",
+    "last_result": "none", "completed_count": 0,
+}
+try:
+    with open(API_POWERCYCLE_HISTORY_PATH, encoding="utf-8") as history_file:
+        saved_history = json.load(history_file)
+    for history_key in ("last_request_at", "last_completed_at", "last_result"):
+        if isinstance(saved_history.get(history_key), str):
+            API_POWERCYCLE_HISTORY[history_key] = saved_history[history_key]
+    API_POWERCYCLE_HISTORY["completed_count"] = max(0, int(saved_history.get("completed_count", 0)))
+except FileNotFoundError:
+    pass
+except (OSError, ValueError, TypeError, AttributeError):
+    logging.warning("Could not load API power-cycle history")
+
+
 def external_recovery_grace_active():
     return (RECOVERY_REQUESTED and WAIT_UNTIL_AFTER_RECOVERY is not None
             and time.time() < WAIT_UNTIL_AFTER_RECOVERY)
@@ -1880,13 +1918,16 @@ def request_klf_reconnect(reason: str = ""):
         ev.set()
 
 
-def note_klf_runtime_success(context: str = "", connection_token=None):
+def note_klf_runtime_success(context: str = "", connection_token=None, *, authenticated=False):
     """Marks a successful runtime KLF operation."""
     global KLF_STATE, LAST_KLF_ERROR, LAST_KLF_OK_TS, KLF_REFUSED_COUNT, SERVICE_DETAIL
     global RECOVERY_WAITING, RECOVERY_WAITING_REASON, RECOVERY_WAITING_UNTIL
 
-    if (RECONNECT_EVENT is not None and RECONNECT_EVENT.is_set()) or not klf_connection_is_current(connection_token):
-        return
+    if (api_powercycle_active()
+            or (RECONNECT_EVENT is not None and RECONNECT_EVENT.is_set())
+            or (RECOVERY_REQUESTED and (not authenticated or external_recovery_grace_active()))
+            or not klf_connection_is_current(connection_token, allow_recovering=authenticated)):
+        return False
     changed = False
     if KLF_STATE != "klf_connected":
         KLF_STATE = "klf_connected"
@@ -1907,12 +1948,15 @@ def note_klf_runtime_success(context: str = "", connection_token=None):
         changed = True
 
     LAST_KLF_OK_TS = datetime.now(timezone.utc).isoformat()
+    KLF_RECOVERY.api_attempted = False
     if changed:
         if CFG.get("verbose", False):
             logging.debug("KLF runtime success: context=%s", context)
         publish_recovery_status()
         publish_service_status()
         publish_bridge_status()
+
+    return True
 
 
 def _runtime_failure_weight(context: str) -> int:
@@ -1955,7 +1999,7 @@ def set_external_recovery_waiting(reason: str, remaining_s: float, context: str 
 
 def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
     global LAST_KLF_ERROR, KLF_STATE, KLF_REFUSED_COUNT, SERVICE_STATE, SERVICE_DETAIL
-    if "command not sent" in str(exc):
+    if api_powercycle_active() or "command not sent" in str(exc):
         return
     klf_state, err_text = classify_klf_error(exc)
     # Keep klf_auth_failed (wrong password) etc. as-is: a power-cycle cannot
@@ -2306,11 +2350,19 @@ async def cleanup_pyvlx_instance(instance, reason=""):
 # KLF / pyvlx
 # ============================================================
 
-def _create_pyvlx_client():
-    return ManagedPyVLX(host=CFG["klf_host"], password=CFG["klf_pw"],
-                        heartbeat_load_all_states=False, on_connection=on_klf_connection_state,
-                        connection_allowed=lambda: not external_recovery_grace_active(),
-                        setup_timeout=CFG["connect_timeout"])
+def _create_pyvlx_client(stop_event):
+    """Share recovery ownership across supervisor-created gateway sessions."""
+    return ManagedPyVLX(
+        host=CFG["klf_host"], password=CFG["klf_pw"],
+        heartbeat_load_all_states=False,
+        api_powercycle_enabled=CFG["api_powercycle_enabled"],
+        recovery_state=KLF_RECOVERY,
+        on_recovery=on_api_powercycle_state,
+        on_connection=on_klf_connection_state,
+        recovery_allowed=lambda: not RECOVERY_REQUESTED,
+        connection_allowed=lambda: not external_recovery_grace_active(),
+        stop_event=stop_event, setup_timeout=CFG["connect_timeout"],
+    )
 
 
 async def connect_pyvlx(stop_event: asyncio.Event):
@@ -2356,8 +2408,14 @@ async def connect_pyvlx(stop_event: asyncio.Event):
 
         try:
             logging.info("pyvlx connect attempt %d", attempt)
-            pyvlx = _create_pyvlx_client()
-            await asyncio.wait_for(pyvlx.load_nodes(), timeout=CFG["connect_timeout"])
+            pyvlx = _create_pyvlx_client(stop_event)
+            # Authentication, optional reboot, boot wait and post-boot login have
+            # separate bounds in ManagedPyVLX. Do not cancel a valid reboot at
+            # the ordinary initial-connect deadline.
+            timeout = float(CFG["connect_timeout"])
+            if KLF_RECOVERY.ever_connected and CFG["api_powercycle_enabled"]:
+                timeout = 3 * timeout + 45.0
+            await asyncio.wait_for(pyvlx.load_nodes(), timeout=timeout)
 
             LAST_KLF_ERROR = None
             LAST_KLF_OK_TS = datetime.now(timezone.utc).isoformat()
@@ -3392,6 +3450,9 @@ async def recovery_waiting_monitor_task():
             await asyncio.sleep(5)
             if not RECOVERY_WAITING:
                 continue
+            if api_recovery_has_priority():
+                continue
+
             if KLF_STATE == "klf_connected":
                 logging.ok("External recovery waiting cleared: KLF connected before cooldown elapsed")
                 RECOVERY_WAITING = False
@@ -3770,7 +3831,8 @@ def klf_connection_is_current(token, allow_recovering=False):
             and gateway.connection.transport is transport
             and gateway._connection_generation == connection_generation
             and gateway._recovery_generation == recovery_generation
-            and not gateway._closing)
+            and not gateway._closing
+            and (allow_recovering or not gateway._recovering))
 
 
 def request_shutdown(stop_event):
@@ -3794,11 +3856,75 @@ async def cancel_bridge_commands():
 def on_klf_connection_state(connected, error):
     global KLF_STATE, LAST_KLF_ERROR
     if connected:
-        note_klf_runtime_success("connection", capture_klf_connection())
-    elif error != "KLF reconnecting" and KLF_SESSION_ACTIVE:
-        note_klf_runtime_failure(PyVLXException(error), "connection")
-        request_klf_reconnect(error)
+        authenticated = pyvlx is not None and pyvlx._setup_owner is not None
+        if note_klf_runtime_success("reconnect", capture_klf_connection(), authenticated=authenticated):
+            if RECOVERY_REQUESTED or RECOVERY_WAITING:
+                clear_external_recovery("KLF connection restored")
+    else:
+        KLF_STATE = "klf_connecting" if error == "KLF reconnecting" else "klf_disconnected"
+        LAST_KLF_ERROR = error
+        # Initial/supervisor setup failures are counted by connect_pyvlx.
+        # Failures of an implicit reconnect inside an active session must
+        # hand control back to the supervisor, even while setup owns the lock.
+        if (error != "KLF reconnecting" and KLF_SESSION_ACTIVE
+                and pyvlx is not None and pyvlx._ever_connected
+                and not api_powercycle_active()):
+            note_klf_runtime_failure(PyVLXException(error), "connection")
+            request_klf_reconnect(error)
+        publish_bridge_status()
 
+
+def api_powercycle_active():
+    return API_POWERCYCLE_STATE in ("rebooting", "waiting", "reconnecting")
+
+def api_recovery_has_priority():
+    """Reserve the reconnect attempt and API boot phase before external escalation."""
+    if not CFG["api_powercycle_enabled"] or RECOVERY_REQUESTED:
+        return False
+    if api_powercycle_active():
+        return True
+    if not KLF_RECOVERY.ever_connected:
+        return False
+    return ((pyvlx is not None and pyvlx._setup_owner is not None) or
+            (KLF_RECOVERY.api_recovery_pending and
+             KLF_RECOVERY.boot_until > asyncio.get_running_loop().time()))
+
+def publish_api_powercycle_status():
+    prefix = f"{CFG['root_topic']}/recovery/api_powercycle"
+    codes = {"idle": 0, "rebooting": 1, "waiting": 2, "reconnecting": 3,
+             "completed": 4, "failed": 5, "interrupted": 6, "recovered": 7, "disabled": 8}
+    values = {**API_POWERCYCLE_HISTORY, "state": API_POWERCYCLE_STATE,
+              "state_code": codes.get(API_POWERCYCLE_STATE, 99),
+              "active": "true" if api_powercycle_active() else "false",
+              "active_code": int(api_powercycle_active()),
+              "enabled": "true" if CFG["api_powercycle_enabled"] else "false",
+              "detail": API_POWERCYCLE_DETAIL}
+    for key, value in values.items():
+        mqtt_publish_if_changed(f"{prefix}/{key}", value, qos=1, retain=True)
+
+def on_api_powercycle_state(state, detail):
+    global API_POWERCYCLE_STATE, API_POWERCYCLE_DETAIL
+    API_POWERCYCLE_STATE = state
+    API_POWERCYCLE_DETAIL = detail
+    now = datetime.now(timezone.utc).isoformat()
+    if state == "rebooting":
+        API_POWERCYCLE_HISTORY["last_request_at"] = now
+    if state == "completed":
+        API_POWERCYCLE_HISTORY["last_completed_at"] = now
+        API_POWERCYCLE_HISTORY["completed_count"] += 1
+    if state in ("completed", "failed", "interrupted", "recovered"):
+        API_POWERCYCLE_HISTORY["last_result"] = state
+    log = logging.warning if state in ("failed", "interrupted") else logging.info
+    log("KLF API power-cycle: state=%s detail=%s", state, detail)
+    try:
+        temporary_path = API_POWERCYCLE_HISTORY_PATH + ".tmp"
+        with open(temporary_path, "w", encoding="utf-8") as history_file:
+            json.dump(API_POWERCYCLE_HISTORY, history_file)
+        os.replace(temporary_path, API_POWERCYCLE_HISTORY_PATH)
+    except OSError:
+        logging.warning("Could not save API power-cycle history")
+    publish_api_powercycle_status()
+    publish_bridge_status()
 
 if __name__ == "__main__":
     try:

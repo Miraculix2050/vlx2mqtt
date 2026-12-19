@@ -101,6 +101,24 @@ Wenn `rain_skip_during_recovery = true` gesetzt ist, wird Rain-Polling während 
 
 Verbindungsaufbau und API-Aufrufe werden einer konkreten Sitzung zugeordnet. Verspätete Transport- und Heartbeat-Ergebnisse können eine neue Verbindung nicht beeinflussen. Beim regulären Beenden werden wartende API-/MQTT-Aufgaben beendet und der Statusmonitor mit begrenzter Wartezeit abgeschaltet. Der Verbindungsabbau fordert keinen KLF-Neustart an.
 
+## Optionaler API Power-Cycle
+
+Die Checkbox **API Power-Cycle aktivieren** im Abschnitt **Recovery / Power-Cycle** ist standardmäßig ausgeschaltet. Nach dem Speichern und einem Neustart des Plugin-Dienstes gilt `api_powercycle_enabled = true`. Die Option ist unabhängig von **Externe Recovery aktivieren**.
+
+Beide Checkboxen sind optional und können gemeinsam eingeschaltet werden. Dann bilden sie zwei Eskalationsstufen: zuerst Wiederanmeldung und API-Neustart, danach bei erfolgloser Wiederherstellung die externe Anforderung entsprechend der vorhandenen Fehlerschwelle und dem Cooldown. Ist keine Anmeldung möglich, kann die API-Stufe übersprungen werden. Es gibt keine zusätzlichen Parameter.
+
+Eine wartende externe Anforderung (`recovery/state=waiting`) bleibt während des API-Wiederverbindungsversuchs und der API-Bootphase pausiert, auch wenn ihr Cooldown bereits abgelaufen ist. Bei erfolgreicher Wiederherstellung wird sie verworfen. Nach einem Fehlschlag wird sie unter Beachtung des Cooldowns freigegeben. Eine unbestätigte API-Anforderung erhält zunächst ihre Bootwartezeit, damit nicht gleichzeitig ein externer Neustart ausgelöst wird.
+
+Hat eine externe Anforderung bereits ausgelöst (`requested`), gibt es keinen zusätzlichen API-Neustart. Verbindungsversuche pausieren bis zum Ende von `external_recovery_grace`; danach versucht das Plugin nur die Wiederanmeldung. Ein durch externe Recovery übernommener API-Versuch wird nicht nachträglich als erfolgreicher API-Neustart gezählt. Der optionale präventive externe Power-Cycle wird ebenfalls während einer API-Recovery pausiert.
+
+Der API Power-Cycle ist ein Software-Neustart des KLF200. Nach einer verlorenen Verbindung meldet sich das Plugin zunächst erneut an, fordert einmal einen API-Neustart an, wartet 30 Sekunden und verbindet anschließend wieder. Beim normalen Plugin-Start erfolgt kein API-Neustart. Während des Ablaufs werden neue Fahrbefehle abgelehnt und nicht für eine spätere Ausführung gespeichert.
+
+Nimmt das KLF überhaupt keine Verbindung mehr an, ist auch der API-Neustart nicht möglich. Die externe Power-Cycle-Anforderung bleibt die letzte Eskalationsmöglichkeit. Fehlt die Bestätigung des API-Aufrufs, wird dieser nicht automatisch wiederholt: Das Plugin wartet die Bootphase ab und versucht nur die Anmeldung erneut.
+
+Alle Phasen erscheinen auch bei ausgeschaltetem Verbose-Logging als `KLF API power-cycle: state=...` im Log.
+
+Die MQTT-Topics unter `<root_topic>/recovery/api_powercycle/` zeigen den aktuellen Ablauf und das letzte Ergebnis. Zeitpunkte, letztes Ergebnis und Zähler werden in `/opt/loxberry/data/plugins/vlx2mqtt/api_powercycle.json` gespeichert und nach einem Plugin-Neustart oder Upgrade erneut publiziert. Der aktuelle Zustand beginnt dann mit `idle` beziehungsweise `disabled`. Bei abruptem Prozessverlust ist zusätzlich `service_status=lost` zu beachten. Der Loxone-Export enthält Aktiv-Anzeige, Statuscode, letzten Abschlusszeitpunkt und Zähler.
+
 ---
 
 <p align="center">

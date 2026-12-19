@@ -271,6 +271,21 @@ unknown=99
 
 `<root_topic>/health` contains a JSON summary with `status`, `status_detail` and `status_live` (each with its `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, the recovery fields (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` and `ts` (publish timestamp in UTC). It is republished every minute, so its `ts` also shows how fresh the retained status is.
 
+## Optional API recovery
+
+The disabled-by-default `api_powercycle_enabled` option publishes state and history under `<root_topic>/recovery/api_powercycle/`. All topics use QoS 1 and retained. `completed` confirms the reboot and subsequent login; `recovered` means login succeeded after an unconfirmed reboot attempt. An unreachable API cannot perform a reboot.
+
+| Topic | Value |
+| --- | --- |
+| `enabled` | `true` / `false` |
+| `active` / `active_code` | `true` / `false`, `1` / `0` |
+| `state` / `state_code` | `idle=0`, `rebooting=1`, `waiting=2`, `reconnecting=3`, `completed=4`, `failed=5`, `interrupted=6`, `recovered=7`, `disabled=8` |
+| `detail` | Diagnostic text |
+| `last_request_at` | UTC ISO-8601 timestamp or `none` |
+| `last_completed_at` | UTC ISO-8601 timestamp or `none` |
+| `last_result` | Last terminal result or `none` |
+| `completed_count` | Number of confirmed reboots followed by successful login |
+
 ---
 
 <p align="center">

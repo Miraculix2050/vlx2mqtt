@@ -10,3 +10,14 @@ On Windows activate the environment with .venv\Scripts\Activate.ps1 in PowerShel
 
 Gateway and MQTT operations are simulated. No live KLF200, broker or LoxBerry is required.
 The connection tests cover session ownership, stale replies, pending commands and shutdown.
+
+The startup test imports the bridge and runs PyVLX up to the mocked socket call.
+It checks both API settings and the external recovery wait. Upgrade tests run the
+shell scripts with temporary directories and service doubles. Use Bash with standard
+GNU tools on Linux or Git Bash installed under C:\Program Files\Git on Windows.
+
+For the UI tests install Perl with CGI, Config::Simple and HTML::Template
+(on Debian use perl, libcgi-pm-perl, libconfig-simple-perl and libhtml-template-perl).
+Run separately from the same directory.
+
+    perl tests/test_frontend.pl

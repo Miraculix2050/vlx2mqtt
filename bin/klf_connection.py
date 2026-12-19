@@ -1,12 +1,29 @@
-"""Own and safely retire serialized KLF200 connections."""
+"""Coordinate KLF200 reconnects and optional, explicitly enabled API recovery."""
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
 from pyvlx import PyVLX
 from pyvlx.connection import Connection
 from pyvlx.exception import PyVLXException
+
+
+@dataclass
+class RecoveryState:
+    """Process-owned recovery facts surviving replacement of a gateway client."""
+
+    api_attempted: bool = False
+    ever_connected: bool = False
+    api_recovery_pending: bool = False
+    reboot_confirmed: bool = False
+    boot_until: float = 0.0
+
+    def cancel_pending_api_recovery(self):
+        self.api_recovery_pending = False
+        self.reboot_confirmed = False
+        self.boot_until = 0.0
 
 
 class SessionConnection(Connection):
@@ -43,10 +60,15 @@ class ManagedPyVLX(PyVLX):
     def __init__(
         self,
         *,
+        api_powercycle_enabled=False,
+        on_recovery=None,
         on_connection=None,
         stop_event=None,
+        boot_wait=30.0,
         setup_timeout=30.0,
+        recovery_allowed=None,
         connection_allowed=None,
+        recovery_state=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -66,19 +88,61 @@ class ManagedPyVLX(PyVLX):
         self._api_tasks = set()
         self._close_report = None
         self._close_task = None
-        self._ever_connected = False
+        self.recovery_state = recovery_state if recovery_state is not None else RecoveryState()
+        self._recovering = False
         self._recovery_generation = 0
         self._heartbeat_failures = 0
+        self._api_enabled = api_powercycle_enabled
+        self._recovery_allowed = recovery_allowed or (lambda: True)
         self._connection_allowed = connection_allowed or (lambda: True)
+        self._on_recovery = on_recovery or (lambda state, detail: None)
         self._on_connection = on_connection or (lambda connected, error: None)
         self._stop_event = stop_event or asyncio.Event()
+        self._boot_wait = boot_wait
         self._setup_timeout = setup_timeout
         self._original_pulse = self.heartbeat.pulse
         self.heartbeat.pulse = self._checked_pulse
         self.connection.register_connection_closed_cb(self._connection_lost)
 
+    @property
+    def _ever_connected(self):
+        return self.recovery_state.ever_connected
+
+    @_ever_connected.setter
+    def _ever_connected(self, value):
+        self.recovery_state.ever_connected = value
+
+    @property
+    def _api_recovery_pending(self):
+        return self.recovery_state.api_recovery_pending
+
+    @_api_recovery_pending.setter
+    def _api_recovery_pending(self, value):
+        self.recovery_state.api_recovery_pending = value
+
+    @property
+    def _reboot_confirmed(self):
+        return self.recovery_state.reboot_confirmed
+
+    @_reboot_confirmed.setter
+    def _reboot_confirmed(self, value):
+        self.recovery_state.reboot_confirmed = value
+
+    @property
+    def _boot_until(self):
+        return self.recovery_state.boot_until
+
+    @_boot_until.setter
+    def _boot_until(self, value):
+        self.recovery_state.boot_until = value
+
     async def _connection_lost(self):
-        if not self._closing and not self.connection.connected and self._setup_owner is None:
+        if (
+            not self._closing
+            and not self._recovering
+            and not self.connection.connected
+            and self._setup_owner is None
+        ):
             self._on_connection(False, "KLF transport closed")
 
     async def ensure_connected(self):
@@ -95,6 +159,8 @@ class ManagedPyVLX(PyVLX):
             task.add_done_callback(self._api_tasks.discard)
         if not self._connection_allowed():
             raise PyVLXException("External power-cycle grace period; command not sent")
+        if self._recovering:
+            raise PyVLXException("KLF API power-cycle in progress; command not sent")
         generation = self._recovery_generation
         async with self._setup_lock:
             if self._closing or self._stop_event.is_set():
@@ -110,22 +176,41 @@ class ManagedPyVLX(PyVLX):
             self._connection_generation += 1
             try:
                 self._on_connection(False, "KLF reconnecting")
+                if self._api_recovery_pending:
+                    self._recovering = True
+                    self._recovery_generation += 1
+                    self._on_recovery("waiting", "Waiting before retrying post-reboot login")
+                    await self._wait_for_boot()
+                    self._on_recovery("reconnecting", "Retrying post-reboot login")
                 async with asyncio.timeout(self._setup_timeout):
                     self._authenticated = False
                     await super().connect()
                     self._authenticated = True
+                if self._api_recovery_pending:
+                    # A previous reboot was accepted, but the post-boot login failed.
+                    # Retry login only, never issue another reboot for that attempt.
+                    self._api_recovery_pending = False
+                    state = "completed" if self._reboot_confirmed else "recovered"
+                    self._on_recovery(state, "KLF reconnected after API reboot request")
+                elif self._ever_connected and self._api_enabled and self._recovery_allowed():
+                    await self._api_powercycle()
                 self._ever_connected = True
                 self._heartbeat_failures = 0
                 self._on_connection(True, None)
                 self._remember_send_permission()
             except asyncio.CancelledError:
+                if self._recovering:
+                    self._on_recovery("interrupted", "API recovery interrupted")
                 await self._close_transport()
                 raise
             except Exception as exc:
+                if self._recovering:
+                    self._on_recovery("failed", str(exc))
                 await self._close_transport()
                 self._on_connection(False, str(exc))
                 raise
             finally:
+                self._recovering = False
                 self._setup_owner = None
 
     async def connect(self):
@@ -133,6 +218,12 @@ class ManagedPyVLX(PyVLX):
 
     def invalidate_queued_commands(self):
         self._recovery_generation += 1
+
+    def cancel_pending_api_recovery(self):
+        """An external power cycle takes over; invalidate queued commands too."""
+        self.invalidate_queued_commands()
+        self._api_recovery_pending = False
+        self._reboot_confirmed = False
 
     def _remember_send_permission(self):
         self._send_permissions[asyncio.current_task()] = (
@@ -149,6 +240,7 @@ class ManagedPyVLX(PyVLX):
             if (
                 self._closing
                 or self._stop_event.is_set()
+                or self._recovering
                 or self._setup_owner is not None
                 or not self._connection_allowed()
             ):
@@ -170,6 +262,44 @@ class ManagedPyVLX(PyVLX):
         await self._stop_heartbeat()
         self.connection.disconnect(notify_callbacks=False)
 
+    async def _api_powercycle(self):
+        self.recovery_state.api_attempted = True
+        self._recovering = True
+        self._recovery_generation += 1
+        self._on_recovery("rebooting", "Requesting KLF reboot via API")
+        await self._stop_heartbeat()
+        # A missing confirmation does not prove that the reboot wasn't executed.
+        # Mark pending before sending to avoid blindly repeating an uncertain reboot.
+        self._api_recovery_pending = True
+        self._reboot_confirmed = False
+        self._boot_until = asyncio.get_running_loop().time() + self._boot_wait
+        async with asyncio.timeout(10.0):
+            if not await self.klf200.reboot():
+                raise PyVLXException("KLF API reboot was not confirmed")
+        self._reboot_confirmed = True
+        self.connection.disconnect(notify_callbacks=False)
+        self._on_recovery("waiting", "API reboot confirmed; waiting for KLF boot")
+        self._boot_until = asyncio.get_running_loop().time() + self._boot_wait
+        await self._wait_for_boot()
+        self._on_recovery("reconnecting", "Reconnecting after API reboot")
+        async with asyncio.timeout(self._setup_timeout):
+            self._authenticated = False
+            await super().connect()
+            self._authenticated = True
+        self._api_recovery_pending = False
+        self._on_recovery("completed", "KLF reconnected after API reboot")
+
+    async def _wait_for_boot(self):
+        remaining = self._boot_until - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
+        else:
+            raise asyncio.CancelledError
+
     async def _checked_pulse(self):
         generation = (self._connection_generation, self._recovery_generation)
         transport = self.connection.transport
@@ -181,6 +311,7 @@ class ManagedPyVLX(PyVLX):
                 and generation == (self._connection_generation, self._recovery_generation)
                 and not self._closing
                 and not self._stop_event.is_set()
+                and not self._recovering
                 and self._setup_owner is None
                 and self._connection_allowed()
             )

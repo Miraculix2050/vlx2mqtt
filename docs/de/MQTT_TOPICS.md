@@ -271,6 +271,21 @@ unknown=99
 
 `<root_topic>/health` enthält eine JSON-Zusammenfassung mit `status`, `status_detail` und `status_live` (jeweils mit `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, den Recovery-Feldern (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` und `ts` (Publish-Zeitstempel in UTC). Sie wird jede Minute erneut veröffentlicht — ihr `ts` zeigt also auch, wie frisch der retained Status ist.
 
+## Optionale API-Recovery
+
+Die standardmäßig deaktivierte Option `api_powercycle_enabled` veröffentlicht Status und Historie unter `<root_topic>/recovery/api_powercycle/`. Alle Topics verwenden QoS 1 und retained. `completed` bestätigt den API-Neustart und die anschließende Anmeldung; `recovered` bedeutet Wiederanmeldung nach einem unbestätigten Neustartversuch. Ohne erreichbare API ist kein API-Neustart möglich.
+
+| Topic-Ende | Wert |
+| --- | --- |
+| `enabled` | `true` / `false` |
+| `active` / `active_code` | `true` / `false`, `1` / `0` |
+| `state` / `state_code` | `idle=0`, `rebooting=1`, `waiting=2`, `reconnecting=3`, `completed=4`, `failed=5`, `interrupted=6`, `recovered=7`, `disabled=8` |
+| `detail` | Diagnosetext |
+| `last_request_at` | UTC-Zeitstempel in ISO 8601 oder `none` |
+| `last_completed_at` | UTC-Zeitstempel in ISO 8601 oder `none` |
+| `last_result` | Letztes Ergebnis oder `none` |
+| `completed_count` | Bestätigte Neustarts mit erfolgreicher Wiederanmeldung |
+
 ---
 
 <p align="center">

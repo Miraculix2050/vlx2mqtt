@@ -101,6 +101,22 @@ If `rain_skip_during_recovery = true` is set, rain polling is paused while recov
 
 Connection setup and API operations belong to a specific session. Late transport and heartbeat results cannot affect its replacement. Regular shutdown cancels queued API/MQTT operations and disables the house status monitor with bounded waits. Cleanup never requests a gateway reboot.
 
+## Optional API power-cycle
+
+**Enable API power-cycle** in **Recovery / Power-Cycle** is unchecked by default. Save the checkbox and restart the plugin service to enable `api_powercycle_enabled = true`, independently of external recovery.
+
+Both options may be enabled together as successive escalation stages: first reconnect and API reboot, then external recovery if restoration fails, using the existing failure threshold and cooldown. If login is impossible, the API stage can be skipped. No additional parameters are required.
+
+A waiting external request stays paused throughout API connection setup and the API boot phase, even after its cooldown expires. Successful restoration clears it; failure releases it subject to the cooldown. An unconfirmed API request first receives its boot wait, preventing an overlapping external power cycle.
+
+Once an external request has been issued, no additional API reboot is sent. Connection attempts pause for `external_recovery_grace`, then retry login only. An API attempt superseded by external recovery is not subsequently counted as API success. Optional preventive external recovery is also paused during API recovery.
+
+This is a software reboot. After a lost connection, the plugin first logs in again, requests one API reboot, waits 30 seconds, and reconnects. Normal plugin startup does not trigger a reboot. New movement commands during recovery are rejected, not queued for later execution. If the gateway cannot accept any connection, an API reboot is impossible; external power cycling remains the final fallback.
+
+An unconfirmed reboot request is not automatically repeated. The plugin waits for boot and retries login only. All phases are logged as `KLF API power-cycle: state=...`, including with verbose logging disabled.
+
+MQTT topics under `<root_topic>/recovery/api_powercycle/` report progress and the last result. Timestamps, last result, and completed count persist in `/opt/loxberry/data/plugins/vlx2mqtt/api_powercycle.json` and are republished after plugin restart or upgrade. The current phase resets to `idle` or `disabled`. After abrupt process loss, also check `service_status=lost`. The Loxone export includes activity, state code, last completion timestamp, and count.
+
 ---
 
 <p align="center">

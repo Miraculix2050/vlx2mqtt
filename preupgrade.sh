@@ -75,6 +75,23 @@ backup_config_to() {
     return 0
 }
 
+# Stop even an inactive service with a scheduled automatic restart before
+# capturing recovery state. State cannot change after this point.
+if ! service_load_state=$(systemctl show -p LoadState --value vlx2mqtt.service 2>/dev/null); then
+    echo "<ERROR> Could not query vlx2mqtt.service"
+    exit 2
+fi
+if [ -z "$service_load_state" ]; then
+    echo "<ERROR> Unknown vlx2mqtt.service state"
+    exit 2
+fi
+if [ "$service_load_state" != "not-found" ]; then
+    sudo -n /bin/systemctl stop vlx2mqtt.service || {
+        echo "<ERROR> Could not stop vlx2mqtt.service before upgrade backup"
+        exit 2
+    }
+fi
+
 # Preserve the full plugin config folder before update files overwrite defaults.
 if [ -d "$PCONFIG" ]; then
     echo "<INFO> Backing up existing config folder"
@@ -91,5 +108,20 @@ if [ -d "$PCONFIG" ]; then
 else
     echo "<INFO> No existing config folder found at $PCONFIG - nothing to back up"
 fi
+
+# The installer replaces the plugin data directory. Keep only recovery state,
+# never its disposable virtual environment.
+PDATA="${LBPDATA:-/opt/loxberry/data/plugins}/${PDIR}"
+for backup_root in "$LOGBACKUPROOT" ${TMPBACKUP_OK:+"$TMPBACKUPROOT"}; do
+    rm -rf "$backup_root/recovery"
+    mkdir -p "$backup_root/recovery" || exit 2
+    chmod 700 "$backup_root/recovery" || exit 2
+    for state_file in api_powercycle.json; do
+        if [ -f "$PDATA/$state_file" ]; then
+            cp -a "$PDATA/$state_file" "$backup_root/recovery/$state_file" || exit 2
+            chmod 600 "$backup_root/recovery/$state_file" || exit 2
+        fi
+    done
+done
 
 exit 0
