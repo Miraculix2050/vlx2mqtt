@@ -286,6 +286,10 @@ Die standardmäßig deaktivierte Option `api_powercycle_enabled` veröffentlicht
 | `last_result` | Letztes Ergebnis oder `none` |
 | `completed_count` | Bestätigte Neustarts mit erfolgreicher Wiederanmeldung |
 
+## Recovery-Benachrichtigungen und MQTT
+
+Die optionalen LoxBerry-Benachrichtigungen führen keine neuen Topics ein. `<root_topic>/recovery/state` und `<root_topic>/recovery/api_powercycle/state` zeigen die jeweilige Recovery-Phase. Die Zustellung einer Benachrichtigung lässt sich daraus nicht ablesen.
+
 ---
 
 <p align="center">

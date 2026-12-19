@@ -168,6 +168,7 @@ if [ -f "$CFGFILE" ]; then
     fi
 
     ensure_ini_key "$CFGFILE" "api_powercycle_enabled" "false" || exit 2
+    ensure_ini_key "$CFGFILE" "recovery_notifications_enabled" "false" || exit 2
     ensure_ini_key "$CFGFILE" "topic_identifier" "name" || { echo "<ERROR> Failed to migrate config key topic_identifier"; exit 2; }
     ensure_ini_key "$CFGFILE" "rain_poll_interval" "300" || { echo "<ERROR> Failed to migrate config key rain_poll_interval"; exit 2; }
     ensure_ini_key "$CFGFILE" "rain_read_timeout" "15.0" || { echo "<ERROR> Failed to migrate config key rain_read_timeout"; exit 2; }
@@ -191,14 +192,14 @@ else
     echo "<INFO> No config file found at $CFGFILE - skipping migration"
 fi
 
-# Restore the selected handover's API history before POSTROOT
+# Restore the selected handover's API history and notification outbox before POSTROOT
 # starts the daemon. Support both the secure v1.0.11 and legacy layouts.
 PDATA="${LBPDATA:-/opt/loxberry/data/plugins}/${PDIR}"
 if [ -n "$RESTORE_SRC" ]; then
     state_backup="${RESTORE_SRC%/config/${PDIR}}/recovery"
     if [ -d "$state_backup" ]; then
         mkdir -p "$PDATA" || exit 2
-        for state_file in api_powercycle.json; do
+        for state_file in api_powercycle.json recovery_notifications.json; do
             if [ -f "$state_backup/$state_file" ]; then
                 cp -a "$state_backup/$state_file" "$PDATA/$state_file" || exit 2
                 chmod 600 "$PDATA/$state_file" || exit 2

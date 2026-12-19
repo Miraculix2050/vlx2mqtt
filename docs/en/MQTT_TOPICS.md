@@ -286,6 +286,10 @@ The disabled-by-default `api_powercycle_enabled` option publishes state and hist
 | `last_result` | Last terminal result or `none` |
 | `completed_count` | Number of confirmed reboots followed by successful login |
 
+## Recovery notifications and MQTT
+
+Optional LoxBerry notifications add no MQTT topics. `<root_topic>/recovery/state` and `<root_topic>/recovery/api_powercycle/state` report the respective recovery phases. They cannot confirm notification delivery.
+
 ---
 
 <p align="center">

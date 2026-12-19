@@ -119,6 +119,17 @@ Alle Phasen erscheinen auch bei ausgeschaltetem Verbose-Logging als `KLF API pow
 
 Die MQTT-Topics unter `<root_topic>/recovery/api_powercycle/` zeigen den aktuellen Ablauf und das letzte Ergebnis. Zeitpunkte, letztes Ergebnis und Zähler werden in `/opt/loxberry/data/plugins/vlx2mqtt/api_powercycle.json` gespeichert und nach einem Plugin-Neustart oder Upgrade erneut publiziert. Der aktuelle Zustand beginnt dann mit `idle` beziehungsweise `disabled`. Bei abruptem Prozessverlust ist zusätzlich `service_status=lost` zu beachten. Der Loxone-Export enthält Aktiv-Anzeige, Statuscode, letzten Abschlusszeitpunkt und Zähler.
 
+## Optionale LoxBerry-Benachrichtigungen
+
+Aktiviere unter **Recovery / Power-Cycle** die Option **Recovery-Ergebnisse als LoxBerry-Benachrichtigung** (`recovery_notifications_enabled = true`). Sie ist standardmäßig ausgeschaltet. Die Meldungen erscheinen unter `/admin/system/tools/showallnotifications.cgi` beim Plugin VLX2MQTT unter **Recovery**.
+
+- **Erfolg** nennt den Weg zur Wiederherstellung. Das kann eine normale Wiederverbindung, ein bestätigter API-Neustart oder eine Wiederverbindung nach einem unbestätigten API-Versuch oder einer externen Anforderung sein. Ob der Strom tatsächlich unterbrochen wurde, kann das Plugin nicht feststellen.
+- **Fehlschlag** wird ohne externe Recovery beim Erreichen der Fehlerschwelle gemeldet. Bei externer Recovery muss nach der Anforderung und der Wartezeit ein weiterer Zugriff fehlschlagen. Während eines API-Neustarts oder der Bootwartezeit wartet das Plugin mit der Bewertung.
+
+Ein normaler Start, einzelne Eskalationsstufen und wiederholte Fehlversuche erzeugen keine Meldungen. Wird die Verbindung nach einem gemeldeten Fehlschlag wiederhergestellt, folgt einmalig eine Erfolgsmeldung.
+
+Ausstehende Meldungen überstehen Neustarts und Updates. Bei Übergabefehlern protokolliert das Plugin den Fehler und versucht es nach 60 Sekunden erneut. Das Ausschalten der Option pausiert den Versand. Die Weiterleitung richtet sich nach den globalen LoxBerry-Einstellungen.
+
 ---
 
 <p align="center">

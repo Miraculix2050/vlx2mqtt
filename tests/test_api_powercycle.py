@@ -474,6 +474,8 @@ def bridge_definitions(names, namespace):
         )
     ]
     namespace.setdefault("capture_klf_connection", lambda: None)
+    namespace.setdefault("RECOVERY_NOTICES", Mock())
+    namespace.setdefault("recovery_notification_worker", AsyncMock())
     namespace.setdefault("CFG", {})
     namespace.setdefault("SHUTDOWN_REQUESTED", False)
     namespace.setdefault("BRIDGE_COMMAND_TASKS", set())

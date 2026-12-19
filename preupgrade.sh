@@ -116,7 +116,7 @@ for backup_root in "$LOGBACKUPROOT" ${TMPBACKUP_OK:+"$TMPBACKUPROOT"}; do
     rm -rf "$backup_root/recovery"
     mkdir -p "$backup_root/recovery" || exit 2
     chmod 700 "$backup_root/recovery" || exit 2
-    for state_file in api_powercycle.json; do
+    for state_file in api_powercycle.json recovery_notifications.json; do
         if [ -f "$PDATA/$state_file" ]; then
             cp -a "$PDATA/$state_file" "$backup_root/recovery/$state_file" || exit 2
             chmod 600 "$backup_root/recovery/$state_file" || exit 2

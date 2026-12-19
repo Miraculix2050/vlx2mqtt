@@ -23,6 +23,7 @@ from typing import Any, Optional
 import paho.mqtt.client as mqtt
 from pyvlx import OpeningDevice, PyVLX
 from klf_connection import ManagedPyVLX, RecoveryState
+from recovery_notifications import RecoveryNotices
 from pyvlx.exception import PyVLXException
 
 try:
@@ -123,6 +124,7 @@ DEFAULT_CFG = {
     "log_max_bytes": 5 * 1024 * 1024,
     "log_backup_count": 5,
     "api_powercycle_enabled": False,
+    "recovery_notifications_enabled": False,
     "external_recovery_enabled": False,
     "external_recovery_threshold": 4,
     "runtime_recovery_command_weight": 2,
@@ -254,6 +256,7 @@ def load_cfg_file(path: str) -> dict:
         print("WARNING: log_backup_count out of range (0..20), using default", file=sys.stderr)
         cfg["log_backup_count"] = DEFAULT_CFG["log_backup_count"]
     cfg["api_powercycle_enabled"] = _cfg_bool(_cfg_str(sec, "api_powercycle_enabled", "false"), False)
+    cfg["recovery_notifications_enabled"] = _cfg_bool(_cfg_str(sec, "recovery_notifications_enabled", "false"), False)
     cfg["external_recovery_enabled"] = _cfg_bool(
         _cfg_str(sec, "external_recovery_enabled", str(cfg["external_recovery_enabled"])),
         default=cfg["external_recovery_enabled"],
@@ -1830,6 +1833,7 @@ def request_external_recovery(reason: str):
     KLF_RECOVERY.cancel_pending_api_recovery()
     if pyvlx is not None:
         pyvlx.cancel_pending_api_recovery()
+    RECOVERY_NOTICES.stage("external")
 
     now = time.time()
     RECOVERY_WAITING = False
@@ -1949,6 +1953,8 @@ def note_klf_runtime_success(context: str = "", connection_token=None, *, authen
 
     LAST_KLF_OK_TS = datetime.now(timezone.utc).isoformat()
     KLF_RECOVERY.api_attempted = False
+    if not external_recovery_grace_active():
+        RECOVERY_NOTICES.success()
     if changed:
         if CFG.get("verbose", False):
             logging.debug("KLF runtime success: context=%s", context)
@@ -2001,6 +2007,7 @@ def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
     global LAST_KLF_ERROR, KLF_STATE, KLF_REFUSED_COUNT, SERVICE_STATE, SERVICE_DETAIL
     if api_powercycle_active() or "command not sent" in str(exc):
         return
+    RECOVERY_NOTICES.begin()
     klf_state, err_text = classify_klf_error(exc)
     # Keep klf_auth_failed (wrong password) etc. as-is: a power-cycle cannot
     # fix credentials, and such states must not count toward recovery.
@@ -2045,6 +2052,7 @@ def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
             logging.warning("Requesting external recovery after %d weighted KLF runtime failures (last=%s context=%s)", KLF_REFUSED_COUNT, klf_state, context)
             request_external_recovery(klf_state)
 
+    record_recovery_failure()
     publish_service_status()
     publish_bridge_status()
 
@@ -2499,6 +2507,8 @@ async def connect_pyvlx(stop_event: asyncio.Event):
                 SERVICE_DETAIL = f"KLF retry in {wait_s:.1f}s"
 
             logging.warning("pyvlx connect failed: %r", e)
+            RECOVERY_NOTICES.begin()
+            record_recovery_failure()
             logging.debug("pyvlx connect error text: %s", err_text)
             logging.debug("classified KLF error as: %s", klf_state)
             logging.debug("reconnect in %.1fs", wait_s)
@@ -3700,6 +3710,7 @@ async def main():
     RECONNECT_EVENT = reconnect_event
     loop = asyncio.get_running_loop()
     MAIN_LOOP = loop
+    notification_task = asyncio.create_task(recovery_notification_worker())
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -3790,6 +3801,8 @@ async def main():
         if pyvlx is not None:
             await cleanup_pyvlx_instance(pyvlx, "shutdown" if stop_event.is_set() else "session exception")
             pyvlx = None
+        notification_task.cancel()
+        await asyncio.gather(notification_task, return_exceptions=True)
         # Session tasks and the pyvlx instance are cleaned up by
         # _run_klf_session() when the session ends.
         try:
@@ -3906,6 +3919,12 @@ def on_api_powercycle_state(state, detail):
     global API_POWERCYCLE_STATE, API_POWERCYCLE_DETAIL
     API_POWERCYCLE_STATE = state
     API_POWERCYCLE_DETAIL = detail
+    if state == "rebooting":
+        RECOVERY_NOTICES.stage("api_attempt")
+    elif state == "completed":
+        RECOVERY_NOTICES.stage("api")
+    elif state == "recovered":
+        RECOVERY_NOTICES.stage("api_unconfirmed")
     now = datetime.now(timezone.utc).isoformat()
     if state == "rebooting":
         API_POWERCYCLE_HISTORY["last_request_at"] = now
@@ -3925,6 +3944,84 @@ def on_api_powercycle_state(state, detail):
         logging.warning("Could not save API power-cycle history")
     publish_api_powercycle_status()
     publish_bridge_status()
+
+NOTIFICATION_WAKE = asyncio.Event()
+
+
+async def deliver_recovery_notification(payload):
+    process = None
+    try:
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notify_recovery.pl")
+        process = await asyncio.create_subprocess_exec(
+            "perl", "-I/opt/loxberry/libs/perllib", helper,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        async with asyncio.timeout(10):
+            _, errors = await process.communicate(json.dumps(payload).encode("utf-8"))
+        if process.returncode:
+            logging.warning("LoxBerry recovery notification failed (exit=%s): %s",
+                            process.returncode, errors.decode(errors="replace")[:300])
+            return False
+        else:
+            logging.info("LoxBerry recovery notification submitted: result=%s path=%s",
+                         payload["result"], payload["path"])
+            return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logging.warning("LoxBerry recovery notification could not be delivered: %s", exc)
+        return False
+    finally:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
+def queue_recovery_notification(payload):
+    NOTIFICATION_WAKE.set()
+
+
+async def recovery_notification_worker():
+    """Retry persisted outcomes serially without delaying gateway recovery."""
+    while True:
+        NOTIFICATION_WAKE.clear()
+        payload = RECOVERY_NOTICES.pending()
+        if payload is not None:
+            if await deliver_recovery_notification(payload):
+                if RECOVERY_NOTICES.acknowledge(payload):
+                    continue
+        try:
+            await asyncio.wait_for(NOTIFICATION_WAKE.wait(), timeout=60)
+        except asyncio.TimeoutError:
+            pass
+
+
+RECOVERY_NOTICES = RecoveryNotices(
+    enabled=CFG["recovery_notifications_enabled"], emit=queue_recovery_notification,
+    history_path="/opt/loxberry/data/plugins/vlx2mqtt/recovery_notifications.json",
+)
+
+
+def record_recovery_failure():
+    """Only report exhaustion of the enabled recovery chain, not a failed stage."""
+    if (CFG.get("api_powercycle_enabled", False) and KLF_RECOVERY.ever_connected
+            and RECONNECT_EVENT is not None and RECONNECT_EVENT.is_set()):
+        return
+    if api_powercycle_active():
+        return
+    if (KLF_RECOVERY.api_recovery_pending
+            and KLF_RECOVERY.boot_until > asyncio.get_running_loop().time()):
+        return
+    if CFG["external_recovery_enabled"]:
+        final = RECOVERY_REQUESTED and not external_recovery_grace_active()
+    else:
+        final = KLF_REFUSED_COUNT >= int(CFG["external_recovery_threshold"])
+    RECOVERY_NOTICES.failure(final=final)
+
 
 if __name__ == "__main__":
     try:

@@ -117,6 +117,17 @@ An unconfirmed reboot request is not automatically repeated. The plugin waits fo
 
 MQTT topics under `<root_topic>/recovery/api_powercycle/` report progress and the last result. Timestamps, last result, and completed count persist in `/opt/loxberry/data/plugins/vlx2mqtt/api_powercycle.json` and are republished after plugin restart or upgrade. The current phase resets to `idle` or `disabled`. After abrupt process loss, also check `service_status=lost`. The Loxone export includes activity, state code, last completion timestamp, and count.
 
+## Optional LoxBerry notifications
+
+Enable **Notify recovery outcomes through LoxBerry** under **Recovery / Power-Cycle** (`recovery_notifications_enabled = true`). This option is off by default. Messages appear in German at `/admin/system/tools/showallnotifications.cgi` under VLX2MQTT, **Recovery**.
+
+- **Success** identifies how connectivity returned. The plugin distinguishes a normal reconnection, a confirmed API reboot, and reconnection after either an unconfirmed API attempt or an external request. It cannot verify whether power was actually interrupted.
+- **Failure** is reported at the failure threshold when external recovery is disabled. With external recovery enabled, another access must fail after the request and grace period. The plugin defers reporting during an API reboot or boot wait.
+
+Normal startup, individual escalation stages and repeated failed attempts generate no notifications. If connectivity returns after a reported failure, the plugin reports success once.
+
+Pending notifications survive restarts and upgrades. The plugin logs submission errors and retries after 60 seconds. Disabling the option pauses delivery. Global LoxBerry forwarding settings apply.
+
 ---
 
 <p align="center">
